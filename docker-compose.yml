@@ -26,6 +26,9 @@ services:
       ORIGIN_PORT: "8081"
       PERMISSION_TIMEOUT: "3"
       IDLE_TIMEOUT: "30"
+      TRIAL_BYTES: "16384"
+      GZIP_LEVEL: "6"
+      MIN_SAVING_RATIO: "0.125"
     ports:
       - "8080:8080"
     healthcheck:
@@ -47,5 +50,7 @@ services:
       ORIGIN_HOST: "origin"
       ORIGIN_PORT: "8081"
       PERMISSION_TIMEOUT: "3"
+      TRIAL_BYTES: "16384"
+      MIN_SAVING_RATIO: "0.125"
     ports:
       - "8000:8000"

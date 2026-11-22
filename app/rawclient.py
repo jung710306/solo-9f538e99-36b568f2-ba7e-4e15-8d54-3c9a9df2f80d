@@ -6,19 +6,49 @@
 2. 收到 100 Continue（许可）后才开始推正文；
 3. 收到最终响应；若源站中途拒收，未发完的正文立即放弃。
 
-返回值里带 ``timeline``（相对开始时间的毫秒级事件序列）和最终响应。
+正文素材对应诊断包两类内容：
+
+* ``logs`` —— 高度重复的日志文本（gzip 友好，期望网关选 gzip）；
+* ``archive`` —— 已压缩/高熵样本（随机字节，gzip 省不出 1/8，期望 identity）。
+
+返回值里带 ``timeline``（相对开始时间的毫秒级事件序列）、100 计数与最终响应。
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import random
 import time
 from dataclasses import dataclass, field
 
 import h11
 
 from .h11io import read_event, send_event
+
+LOGS = "logs"
+ARCHIVE = "archive"
+PAYLOAD_KINDS = (LOGS, ARCHIVE)
+
+# 一条典型诊断日志行，重复多次即“容易压缩的日志”
+_LOG_LINE = (
+    b"2026-11-22T10:00:00.123Z INFO node-7 diagnostics "
+    b"cpu=12.4% mem=38.1% disk=66.0% status=healthy request_id=abc-0001\n"
+)
+
+
+def make_payload(kind: str, size: int, *, seed: int = 20261122) -> bytes:
+    """生成指定类型与长度的正文样本。"""
+    if size <= 0:
+        return b""
+    if kind == LOGS:
+        repeats = size // len(_LOG_LINE) + 1
+        return (_LOG_LINE * repeats)[:size]
+    if kind == ARCHIVE:
+        rng = random.Random(seed)
+        return bytes(rng.getrandbits(8) for _ in range(size))
+    raise ValueError(f"未知正文类型: {kind}")
 
 
 @dataclass
@@ -27,6 +57,7 @@ class UploadResult:
     port: int
     path: str
     body_size: int
+    payload_kind: str = LOGS
     timeline: list[dict] = field(default_factory=list)
     status_code: int | None = None
     reason: str | None = None
@@ -34,18 +65,37 @@ class UploadResult:
     response_body: bytes = b""
     body_bytes_sent: int = 0
     got_100: bool = False
+    continue_count: int = 0
     error: str | None = None
 
+    @property
+    def origin_json(self) -> dict | None:
+        """源站 /accept 类响应的 JSON（含编码与线上/还原字节）。"""
+        if not self.response_body:
+            return None
+        try:
+            data = json.loads(self.response_body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
     def as_dict(self) -> dict:
+        origin = self.origin_json or {}
         return {
             "target": f"http://{self.host}:{self.port}{self.path}",
+            "payload_kind": self.payload_kind,
             "body_size": self.body_size,
             "got_100_continue": self.got_100,
+            "continue_count": self.continue_count,
             "status_code": self.status_code,
             "reason": self.reason,
             "response_headers": self.response_headers,
             "response_body": self.response_body.decode("utf-8", "replace"),
             "body_bytes_sent": self.body_bytes_sent,
+            # 网关实际选用的编码（取自源站完整还原后的回执）
+            "encoding_used": origin.get("encoding"),
+            "origin_wire_bytes": origin.get("wire_bytes"),
+            "origin_restored_bytes": origin.get("restored_bytes"),
             "error": self.error,
             "timeline": self.timeline,
         }
@@ -61,11 +111,19 @@ async def upload_once(
     path: str,
     body_size: int,
     *,
+    payload_kind: str = LOGS,
+    payload: bytes | None = None,
     permission_timeout: float = 30.0,
     overall_timeout: float = 60.0,
 ) -> UploadResult:
     """发起一次 100-continue 上传，返回带时间线的结果。"""
-    result = UploadResult(host=host, port=port, path=path, body_size=body_size)
+    if payload is None:
+        payload = make_payload(payload_kind, body_size)
+    else:
+        body_size = len(payload)
+        payload_kind = payload_kind
+    result = UploadResult(host=host, port=port, path=path, body_size=body_size,
+                          payload_kind=payload_kind)
     start = time.monotonic()
 
     def mark(event: str, **extra) -> None:
@@ -82,13 +140,14 @@ async def upload_once(
     final_response: dict = {}
 
     async def receiver() -> None:
-        """读循环：先等 100，再收最终响应。"""
+        """读循环：先等 100（可能有且仅有一次），再收最终响应。"""
         while True:
             event = await read_event(conn, reader, overall_timeout)
             if isinstance(event, h11.InformationalResponse) and \
                     event.status_code == 100:
+                result.continue_count += 1
                 result.got_100 = True
-                mark("recv_100_continue")
+                mark("recv_100_continue", count=result.continue_count)
                 permission.set()
                 continue
             if isinstance(event, h11.Response):
@@ -129,7 +188,8 @@ async def upload_once(
                 ],
             ),
         )
-        mark("request_headers_sent", body_size=body_size)
+        mark("request_headers_sent", body_size=body_size,
+             payload_kind=payload_kind)
 
         # 关键：在源站许可到达前不发送任何正文；
         # 若最终响应（拒收/504）先到，也立即结束发送协程
@@ -157,6 +217,7 @@ async def upload_once(
             return
 
         remaining = body_size
+        offset = 0
         mark("body_send_start")
         while remaining > 0:
             # 源站已经在中途回最终响应时，立刻停止发送（终端无需发完正文）
@@ -165,7 +226,7 @@ async def upload_once(
                      bytes_sent=result.body_bytes_sent,
                      unsent=remaining)
                 return
-            chunk = b"x" * min(CHUNK_SIZE, remaining)
+            chunk = payload[offset:offset + min(CHUNK_SIZE, remaining)]
             try:
                 await send_event(conn, writer, h11.Data(data=chunk))
             except (ConnectionError, BrokenPipeError,
@@ -177,6 +238,7 @@ async def upload_once(
                      reason=f"{type(exc).__name__}: {exc}")
                 return
             result.body_bytes_sent += len(chunk)
+            offset += len(chunk)
             remaining -= len(chunk)
             # 每块之间让出事件循环，使接收协程能及时处理中途拒收
             await asyncio.sleep(0)

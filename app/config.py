@@ -23,6 +23,12 @@ class Settings:
     idle_timeout: float = 30.0
     # 样例源站 /reject-mid 读取多少字节后拒收
     reject_after_bytes: int = 4096
+    # 试压取样字节数：取正文前 N 字节做 gzip 试压（小包即全包）
+    trial_bytes: int = 16 * 1024
+    # gzip 压缩等级
+    gzip_level: int = 6
+    # 至少省掉多少比例才启用 gzip（默认 1/8）
+    min_saving_ratio: float = 1 / 8
 
 
 def env_settings() -> Settings:
@@ -40,4 +46,7 @@ def env_settings() -> Settings:
         permission_timeout=_get("PERMISSION_TIMEOUT", 10.0),
         idle_timeout=_get("IDLE_TIMEOUT", 30.0),
         reject_after_bytes=_get("REJECT_AFTER_BYTES", 4096),
+        trial_bytes=_get("TRIAL_BYTES", 16 * 1024),
+        gzip_level=_get("GZIP_LEVEL", 6),
+        min_saving_ratio=_get("MIN_SAVING_RATIO", 1 / 8),
     )

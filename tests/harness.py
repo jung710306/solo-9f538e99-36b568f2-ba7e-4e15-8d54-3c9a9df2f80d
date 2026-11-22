@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 from app import gateway, origin
 from app.config import Settings
@@ -24,11 +25,20 @@ class Harness:
         self.stats = OriginStats()
         self._origin_server: asyncio.AbstractServer | None = None
         self._gateway_server: asyncio.AbstractServer | None = None
+        self._origin_handlers: set[asyncio.Task] = set()
 
     async def start(self) -> "Harness":
         s = self.settings
+
+        def _spawn_origin(reader, writer):
+            task = asyncio.create_task(
+                origin._handle(reader, writer, s, self.stats)
+            )
+            self._origin_handlers.add(task)
+            task.add_done_callback(self._origin_handlers.discard)
+
         self._origin_server = await asyncio.start_server(
-            lambda r, w: origin._handle(r, w, s, self.stats),
+            _spawn_origin,
             host="127.0.0.1", port=0,
         )
         s.origin_port = self._origin_server.sockets[0].getsockname()[1]
@@ -44,6 +54,12 @@ class Harness:
             if server is not None:
                 server.close()
                 await server.wait_closed()
+        # 取消仍在挂起的源站连接处理（如 /hang、/hang-gzip 的长等待）
+        for task in list(self._origin_handlers):
+            task.cancel()
+        for task in list(self._origin_handlers):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
     @property
     def gateway_addr(self) -> tuple[str, int]:

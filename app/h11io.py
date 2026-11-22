@@ -67,6 +67,8 @@ async def read_event(
                 conn.receive_data(b"")
                 continue
             conn.receive_data(chunk)
+            # 一次 socket 读取可能已包含多个协议事件的数据：
+            # 回到循环顶部继续 next_event()，不要在这里重复读 socket
             continue
         if event is h11.PAUSED:
             raise PausedError("h11 连接进入 PAUSED 状态，本网关不支持该场景")
